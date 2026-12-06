@@ -23,12 +23,14 @@ class ConversionWorker(QRunnable):
         output_directory: Path,
         target_format: str,
         export_pdf: bool,
+        delete_originals: bool = False,
     ) -> None:
         super().__init__()
         self.archive_paths = archive_paths
         self.output_directory = output_directory
         self.target_format = target_format
         self.export_pdf = export_pdf
+        self.delete_originals = delete_originals
         self.signals = WorkerSignals()
         self.cancel_event = threading.Event()
 
@@ -52,11 +54,21 @@ class ConversionWorker(QRunnable):
                     self.export_pdf,
                     self.cancel_event.is_set,
                 )
+                message = ""
+                if self.delete_originals:
+                    try:
+                        archive_path.unlink()
+                    except OSError as error:
+                        message = (
+                            "Conversion succeeded, but the original file "
+                            f"could not be deleted: {error}"
+                        )
                 results.append(
                     ConversionItemResult(
                         original_name=archive_path.name,
                         status="Success",
                         output_path=output_path,
+                        message=message,
                     )
                 )
             except (ConversionError, OSError) as error:

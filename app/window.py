@@ -5,7 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSettings, QThreadPool
+from PySide6.QtCore import QSettings, QThreadPool, Qt
+from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -81,7 +83,6 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.format_combo)
         controls.addSpacing(20)
         self.pdf_checkbox = QCheckBox("Export as PDF")
-        controls.addWidget(self.pdf_checkbox)
         controls.addStretch()
 
         self.convert_button = QPushButton("Convert")
@@ -112,8 +113,27 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(False)
         layout.addWidget(self.progress)
 
-        self.status_label = QLabel("No ZIP files selected.")
-        layout.addWidget(self.status_label)
+        self.status_label = QLabel()
+        self.status_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Preferred,
+        )
+        self._set_status_text("No ZIP files selected.")
+        file_list_layout = QHBoxLayout()
+        file_list_layout.addWidget(self.status_label)
+        self.clear_files_button = QPushButton("Clear")
+        self.clear_files_button.setEnabled(False)
+        self.clear_files_button.clicked.connect(self.clear_files)
+        file_list_layout.addWidget(self.clear_files_button)
+        layout.addLayout(file_list_layout)
+        file_options_layout = QHBoxLayout()
+        file_options_layout.addWidget(self.pdf_checkbox)
+        self.delete_originals_checkbox = QCheckBox(
+            "Delete file(s) after completion"
+        )
+        file_options_layout.addWidget(self.delete_originals_checkbox)
+        file_options_layout.addStretch()
+        layout.addLayout(file_options_layout)
 
         self.results_table = QTableWidget(0, 5)
         self.results_table.setHorizontalHeaderLabels(
@@ -131,6 +151,27 @@ class MainWindow(QMainWindow):
     def dragEnterEvent(self, event) -> None:
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_status_label()
+
+    def _set_status_text(self, text: str) -> None:
+        self._status_text = text
+        self._update_status_label()
+
+    def _update_status_label(self) -> None:
+        width = self.status_label.contentsRect().width()
+        metrics = QFontMetrics(self.status_label.font())
+        display_text = metrics.elidedText(
+            self._status_text,
+            Qt.TextElideMode.ElideRight,
+            width,
+        )
+        self.status_label.setText(display_text)
+        self.status_label.setToolTip(
+            self._status_text if display_text != self._status_text else ""
+        )
 
     def dropEvent(self, event) -> None:
         paths = [
@@ -172,14 +213,27 @@ class MainWindow(QMainWindow):
         self.drop_label.setText(
             f"{len(self.selected_files)} ZIP file(s) selected"
         )
-        self.status_label.setText(
+        self._set_status_text(
             ", ".join(path.name for path in self.selected_files)
         )
         self.convert_button.setEnabled(bool(self.selected_files))
+        self.clear_files_button.setEnabled(
+            bool(self.selected_files) and self.active_worker is None
+        )
 
         if not self.output_folder.text() and self.selected_files:
             common_parent = self.selected_files[0].parent
             self.output_folder.setText(str(common_parent / "converted"))
+
+    def clear_files(self) -> None:
+        if self.active_worker:
+            return
+
+        self.selected_files.clear()
+        self.drop_label.setText("Drag ZIP files here")
+        self._set_status_text("No ZIP files selected.")
+        self.convert_button.setEnabled(False)
+        self.clear_files_button.setEnabled(False)
 
     def choose_output_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(
@@ -220,21 +274,23 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(True)
         self.progress.setValue(0)
         self.convert_button.setEnabled(False)
+        self.clear_files_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
-        self.status_label.setText("Starting conversion...")
+        self._set_status_text("Starting conversion...")
 
         worker = ConversionWorker(
             list(self.selected_files),
             output_directory,
             self.format_combo.currentText(),
             self.pdf_checkbox.isChecked(),
+            self.delete_originals_checkbox.isChecked(),
         )
         self.active_worker = worker
         worker.signals.started.connect(self.on_worker_started)
         worker.signals.progress.connect(self.on_worker_progress)
         worker.signals.finished.connect(self.on_worker_finished)
         worker.signals.error.connect(
-            lambda message: self.status_label.setText(message)
+            lambda message: self._set_status_text(message)
         )
         self.thread_pool.start(worker)
 
@@ -242,24 +298,25 @@ class MainWindow(QMainWindow):
         if self.active_worker:
             self.active_worker.cancel()
             self.cancel_button.setEnabled(False)
-            self.status_label.setText("Cancellation requested...")
+            self._set_status_text("Cancellation requested...")
 
     def on_worker_started(self, name: str) -> None:
-        self.status_label.setText(f"Processing {name}...")
+        self._set_status_text(f"Processing {name}...")
 
     def on_worker_progress(self, name: str, percent: int) -> None:
         self.progress.setValue(percent)
-        self.status_label.setText(f"Processed {name}")
+        self._set_status_text(f"Processed {name}")
 
     def on_worker_finished(self, results: list[ConversionItemResult]) -> None:
         self.results = results
         self.active_worker = None
         self.progress.setVisible(False)
         self.convert_button.setEnabled(bool(self.selected_files))
+        self.clear_files_button.setEnabled(bool(self.selected_files))
         self.cancel_button.setEnabled(False)
 
         successful = sum(result.status == "Success" for result in results)
-        self.status_label.setText(
+        self._set_status_text(
             f"Finished: {successful} succeeded, {len(results) - successful} failed"
         )
         self.render_results()
